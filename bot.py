@@ -1,24 +1,33 @@
 import os
+import re
 import sys
 import json
 import time
 import random
+import subprocess
 import requests
 from curl_cffi import requests as cf_requests
 
 # ==========================================
-# 1. إعدادات الموقع
+# 1. إعدادات الموقع (مطابقة للطلب الأول في المتصفح)
 # ==========================================
-CHECK_URL = "https://ieltsregistration.britishcouncil.org/modernisation/api/districts/flexible/exams/PF~IELTS/exam-dates?lang=en-GB"
-REQUEST_METHOD = "POST"
-PAYLOAD = {"daysToNearestCdExam": 0, "districtIds": [3298], "examModule": 1}
+CHECK_URL = "https://ieltsregistration.britishcouncil.org/modernisation/api/districts/exams/PF~IELTS/exam-dates?lang=en-GB"
+BOOKING_LINK = "https://ieltsregistration.britishcouncil.org/"
+
+PAYLOAD = {
+    "daysToNearestCdExam": 0,
+    "daysToNearestPbExam": 0,
+    "ieltsModule": 1,
+    "examFormat": 2,
+    "districtIds": [3298],
+}
 
 # ==========================================
-# 2. إعدادات تلغرام
+# 2. إعدادات تلغرام والملفات
 # ==========================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
-SEEN_FILE = "seen_dates.json"
+STATE_FILE = "last_open_dates.json"
 
 HEADERS = {
     "Accept": "application/json, text/plain, */*",
@@ -28,6 +37,12 @@ HEADERS = {
     "Accept-Language": "en-GB,en;q=0.9",
 }
 
+def play_mac_alarm():
+    """تشغيل صوت تنبيه فوري على الماك."""
+    if sys.platform == "darwin":
+        for _ in range(3):
+            subprocess.run(["afplay", "/System/Library/Sounds/Glass.aiff"], check=False)
+
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
         raise ValueError("يرجى التأكد من إدخال BOT_TOKEN و CHAT_ID.")
@@ -35,96 +50,77 @@ def send_telegram(message):
     resp = requests.post(url, json={"chat_id": CHAT_ID, "text": message}, timeout=15)
     resp.raise_for_status()
 
-def load_seen():
-    if os.path.exists(SEEN_FILE):
+def load_last_open():
+    if os.path.exists(STATE_FILE):
         try:
-            with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
                 return set(json.load(f))
         except Exception:
             return set()
     return set()
 
-def save_seen(seen_set):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(seen_set)), f, ensure_ascii=False, indent=2)
+def save_last_open(open_set):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(list(open_set)), f, ensure_ascii=False, indent=2)
 
-def extract_dates(data):
-    items = []
-    if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict):
-        for key in ("examDates", "dates", "sessions", "results", "data", "items"):
-            if isinstance(data.get(key), list):
-                items = data[key]
-                break
-        if not items:
-            for val in data.values():
-                if isinstance(val, list) and len(val) > 0:
-                    items = val
-                    break
+def extract_dates(raw_text):
+    # يلتقط التاريخ بصيغة YYYY-MM-DD سواء ورد منفرداً أو متبوعاً بـ T00:00:00
+    return sorted(set(re.findall(r"\b202[6-9]-\d{2}-\d{2}", raw_text)))
 
-    results = []
-    for item in items:
-        if isinstance(item, dict):
-            date_val = item.get("date") or item.get("examDate") or item.get("startDate") or item.get("sessionDate")
-            loc_val = item.get("location") or item.get("city") or item.get("venue") or ""
-            if date_val:
-                results.append(f"{date_val} {loc_val}".strip())
-            else:
-                results.append(json.dumps(item, ensure_ascii=False)[:150])
-        else:
-            results.append(str(item))
-    return results
-
-def check_once():
-    if REQUEST_METHOD.upper() == "POST":
-        resp = cf_requests.post(
-            CHECK_URL,
-            headers=HEADERS,
-            json=PAYLOAD,
-            impersonate="chrome",
-            timeout=25,
-        )
-    else:
-        resp = cf_requests.get(
-            CHECK_URL,
-            headers=HEADERS,
-            impersonate="chrome",
-            timeout=25,
-        )
+def check_once(debug=False):
+    resp = cf_requests.post(
+        CHECK_URL,
+        headers=HEADERS,
+        json=PAYLOAD,
+        impersonate="chrome",
+        timeout=20,
+    )
 
     if resp.status_code != 200:
-        print(f"فشل الاتصال برمز: {resp.status_code}")
-        print("تفاصيل الرد:", resp.text[:300])
+        print(f"[{time.strftime('%H:%M:%S')}] فشل الاتصال برمز: {resp.status_code}")
         resp.raise_for_status()
 
-    data = resp.json()
-    current_dates = extract_dates(data)
-    seen_dates = load_seen()
-    new_dates = [d for d in current_dates if d not in seen_dates]
+    raw_text = resp.text
+    if debug:
+        print("الرد الخام من الموقع:", raw_text[:500])
 
-    if new_dates:
-        seen_dates.update(new_dates)
-        save_seen(seen_dates)
-        text = "🚨 تنبيه! ظهرت مواعيد IELTS جديدة الآن:\n\n" + "\n".join(f"• {d}" for d in new_dates[:15])
-        send_telegram(text)
-        print(f"[تم الإرسال] تم رصد {len(new_dates)} موعد جديد.")
+    current_open = set(extract_dates(raw_text))
+    previous_open = load_last_open()
+    newly_opened = sorted(current_open - previous_open)
+
+    if current_open != previous_open:
+        save_last_open(current_open)
+
+    if newly_opened:
+        msg = (
+            "🚨🚨 موعد IELTS على الحاسوب مفتوح الآن في الجزائر!\n\n"
+            + "\n".join(f"📅 {d}" for d in newly_opened[:15])
+            + f"\n\n🔗 احجزي فوراً:\n{BOOKING_LINK}"
+        )
+        print(f"[{time.strftime('%H:%M:%S')}] 🚨 موعد جديد: {newly_opened}")
+        play_mac_alarm()
+        send_telegram(msg)
     else:
-        print("تم فحص الموقع بنجاح: لا توجد مواعيد جديدة حالياً.")
+        print(f"[{time.strftime('%H:%M:%S')}] لا توجد مواعيد مفتوحة الآن.")
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        send_telegram("✅ تم ربط البوت بنجاح! ستصلكِ التنبيهات هنا فور ظهور المواعيد.")
-        print("تم إرسال رسالة الاختبار إلى تلغرام.")
+        play_mac_alarm()
+        send_telegram("✅ تم تحديث البوت بالرابط والبيانات الصحيحة للجزائر!")
+        print("تم الاختبار بنجاح.")
+        sys.exit(0)
+
+    if "--debug" in sys.argv:
+        check_once(debug=True)
         sys.exit(0)
 
     if "--loop" in sys.argv:
-        print("بدأ الفحص المستمر على الحاسوب... (لإيقافه اضغطي Ctrl + C)")
+        print("🚀 بدأ الفحص السريع (كل 18–25 ثانية)... للإيقاف اضغطي Ctrl + C")
         while True:
             try:
                 check_once()
             except Exception as e:
-                print(f"حدث خطأ أثناء الفحص: {e}")
-            time.sleep(random.randint(45, 75))
+                print(f"[{time.strftime('%H:%M:%S')}] خطأ مؤقت: {e}")
+            time.sleep(random.randint(18, 25))
     else:
         check_once()
