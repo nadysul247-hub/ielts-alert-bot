@@ -29,11 +29,11 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
         run: python bot.py
 
-      - name: Save seen dates to avoid duplicates
+      - name: Save open dates state
         run: |
-          if [ -f seen_dates.json ]; then
+          if [ -f last_open_dates.json ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add seen_dates.json
-            git diff --staged --quiet || (git commit -m "Update seen dates" && git push)
+            git add last_open_dates.json
+            git diff --staged --quiet || (git commit -m "Update open dates" && git push)
           fi
